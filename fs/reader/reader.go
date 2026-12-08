@@ -60,6 +60,31 @@ type PassthroughFdGetter interface {
 	GetPassthroughFd(ctx context.Context, mergeBufferSize int64, mergeWorkerCount int) (uintptr, cache.Reader, error)
 }
 
+// PrevChunk describes one chunk of the previous version of a file.
+type PrevChunk struct {
+	Size   int64
+	Digest string
+}
+
+// PreviousFileProvider is implemented by readers that can complete the local
+// copy of a file from the local copy of its previous version. After an
+// in-place update, the previous copy still holds every chunk that did not
+// change, so only the changed chunks need to come from the registry.
+type PreviousFileProvider interface {
+	// SetPreviousFile registers the local copy of the previous version of the
+	// file id. chunks lists the chunks (by offset) that are identical in the
+	// previous and the current version. The reader takes ownership of closer.
+	SetPreviousFile(id uint32, ra io.ReaderAt, closer io.Closer, chunks map[int64]PrevChunk)
+	// ReleasePreviousFiles drops every registered previous copy.
+	ReleasePreviousFiles()
+}
+
+type prevFile struct {
+	ra     io.ReaderAt
+	closer io.Closer
+	chunks map[int64]PrevChunk
+}
+
 // VerifiableReader produces a Reader with a given verifier.
 type VerifiableReader struct {
 	r *reader
@@ -343,10 +368,81 @@ type reader struct {
 
 	verify   bool
 	verifier func(uint32, string) (digest.Verifier, error)
+
+	// prev holds local copies of previous file versions, keyed by file id.
+	prev   map[uint32]*prevFile
+	prevMu sync.Mutex
 }
 
 func (gr *reader) Metadata() metadata.Reader {
 	return gr.r
+}
+
+// SetPreviousFile implements PreviousFileProvider.
+func (gr *reader) SetPreviousFile(id uint32, ra io.ReaderAt, closer io.Closer, chunks map[int64]PrevChunk) {
+	gr.prevMu.Lock()
+	if gr.prev == nil {
+		gr.prev = make(map[uint32]*prevFile)
+	}
+	old := gr.prev[id]
+	gr.prev[id] = &prevFile{ra: ra, closer: closer, chunks: chunks}
+	gr.prevMu.Unlock()
+	if old != nil && old.closer != nil {
+		old.closer.Close()
+	}
+}
+
+// ReleasePreviousFiles implements PreviousFileProvider.
+func (gr *reader) ReleasePreviousFiles() {
+	gr.prevMu.Lock()
+	prev := gr.prev
+	gr.prev = nil
+	gr.prevMu.Unlock()
+	for _, pf := range prev {
+		if pf.closer != nil {
+			pf.closer.Close()
+		}
+	}
+}
+
+// dropPreviousFile releases the previous copy of one file, once the current
+// version is complete in the cache.
+func (gr *reader) dropPreviousFile(id uint32) {
+	gr.prevMu.Lock()
+	pf := gr.prev[id]
+	delete(gr.prev, id)
+	gr.prevMu.Unlock()
+	if pf != nil && pf.closer != nil {
+		pf.closer.Close()
+	}
+}
+
+// readPrevious fills p with the chunk (offset, size, digest) of file id from
+// the local copy of the previous version, if that copy holds the same chunk.
+// It reports whether p now holds the verified chunk. On false, the caller
+// fetches the chunk as usual and overwrites p.
+func (gr *reader) readPrevious(id uint32, offset, size int64, chunkDigestStr string, p []byte) bool {
+	if chunkDigestStr == "" || int64(len(p)) != size {
+		return false
+	}
+	gr.prevMu.Lock()
+	pf := gr.prev[id]
+	gr.prevMu.Unlock()
+	if pf == nil {
+		return false
+	}
+	c, ok := pf.chunks[offset]
+	if !ok || c.Size != size || c.Digest != chunkDigestStr {
+		return false
+	}
+	n, err := pf.ra.ReadAt(p, offset)
+	if int64(n) != size || (err != nil && err != io.EOF) {
+		return false
+	}
+	if err := gr.verifyChunk(id, p, chunkDigestStr); err != nil {
+		return false
+	}
+	return true
 }
 
 func (gr *reader) setLastReadTime(lastReadTime time.Time) {
@@ -405,6 +501,7 @@ func (gr *reader) Close() error {
 		return nil
 	}
 	gr.closed = true
+	gr.ReleasePreviousFiles()
 	var errs []error
 	if err := gr.cache.Close(); err != nil {
 		errs = append(errs, err)
@@ -557,6 +654,9 @@ func (sf *file) GetPassthroughFd(ctx context.Context, mergeBufferSize int64, mer
 		if err != nil {
 			return 0, nil, err
 		}
+		// The current version is complete in the cache now, so the copy of the
+		// previous version is not needed for this file anymore.
+		sf.gr.dropPreviousFile(sf.id)
 	}
 
 	readerAt := r.GetReaderAt()
@@ -619,6 +719,19 @@ func (sf *file) prefetchEntireFileSequential(entireCacheID string) (int64, error
 				continue
 			}
 			r.Close()
+		}
+
+		// After an in-place update, an unchanged chunk is still in the local
+		// copy of the previous version of this file.
+		if sf.gr.readPrevious(sf.id, chunkOffset, chunkSize, chunkDigestStr, ip) {
+			if _, err := w.Write(ip); err != nil {
+				sf.gr.putBuffer(b)
+				w.Abort()
+				return bytesFromRegistry, fmt.Errorf("failed to write reused data: %w", err)
+			}
+			offset = chunkOffset + chunkSize
+			sf.gr.putBuffer(b)
+			continue
 		}
 
 		if _, err := sf.fr.ReadAt(ip, chunkOffset); err != nil && err != io.EOF {
@@ -791,6 +904,16 @@ func (sf *file) processBatchChunks(args *batchWorkerArgs) error {
 					continue
 				}
 			}
+		}
+
+		// After an in-place update, an unchanged chunk is still in the local
+		// copy of the previous version of this file.
+		if sf.gr.readPrevious(sf.id, chunk.offset, chunk.size, chunk.digestStr, bufStart) {
+			readInfos = append(readInfos, chunkReadInfo{
+				offset: chunk.bufferPos,
+				size:   chunk.size,
+			})
+			continue
 		}
 
 		n, err := sf.fr.ReadAt(bufStart, chunk.offset)

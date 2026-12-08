@@ -19,6 +19,8 @@ package layer
 import (
 	"sort"
 	"testing"
+
+	"github.com/containerd/stargz-snapshotter/fs/reader"
 )
 
 // snap builds a tocSnapshot from a list of file entries. Each file has an id, a
@@ -185,4 +187,41 @@ func equalChunks(a, b []ChunkRef) bool {
 		}
 	}
 	return true
+}
+
+func TestDiffSnapshotsPrevFiles(t *testing.T) {
+	oldSnap := snap(
+		fileSpec{id: 1, name: ""},
+		fileSpec{id: 2, parent: 1, name: "weights", chunks: []chunkSpec{{0, 100, "d0"}, {100, 100, "d1"}, {200, 100, "d2"}}},
+		fileSpec{id: 3, parent: 1, name: "config", chunks: []chunkSpec{{0, 10, "c0"}}},
+		fileSpec{id: 4, parent: 1, name: "same", chunks: []chunkSpec{{0, 50, "s0"}}},
+	)
+	newSnap := snap(
+		fileSpec{id: 1, name: ""},
+		// one chunk in the middle changes, and the file keeps its size
+		fileSpec{id: 2, parent: 1, name: "weights", chunks: []chunkSpec{{0, 100, "d0"}, {100, 100, "x1"}, {200, 100, "d2"}}},
+		// the only chunk changes, so no chunk is shared
+		fileSpec{id: 3, parent: 1, name: "config", chunks: []chunkSpec{{0, 12, "c0-new"}}},
+		fileSpec{id: 4, parent: 1, name: "same", chunks: []chunkSpec{{0, 50, "s0"}}},
+	)
+	got := diffSnapshots(oldSnap, newSnap)
+	if got.Fallback {
+		t.Fatalf("unexpected fallback: %s", got.FallbackReason)
+	}
+	if len(got.PrevFiles) != 1 {
+		t.Fatalf("PrevFiles: got %d files, want 1: %+v", len(got.PrevFiles), got.PrevFiles)
+	}
+	pf, ok := got.PrevFiles[2]
+	if !ok {
+		t.Fatalf("PrevFiles lacks the changed file 2: %+v", got.PrevFiles)
+	}
+	if want := reader.GenID(2, 0, 300); pf.CacheKey != want {
+		t.Errorf("cache key: got %s, want %s", pf.CacheKey, want)
+	}
+	if len(pf.Chunks) != 2 || pf.Chunks[0].Digest != "d0" || pf.Chunks[200].Digest != "d2" || pf.Chunks[0].Size != 100 {
+		t.Errorf("shared chunks: got %+v, want offsets 0 and 200", pf.Chunks)
+	}
+	if _, ok := pf.Chunks[100]; ok {
+		t.Errorf("the changed chunk at 100 is listed as shared")
+	}
 }

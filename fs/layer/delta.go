@@ -46,6 +46,16 @@ type DeltaResult struct {
 	AddedChunks    []ChunkRef
 	StaleCacheKeys []string
 	ChangedFiles   []uint32
+	// PrevFiles lists, for every changed file, the cache key of the local copy
+	// of its previous version and the chunks that the two versions share. The
+	// new reader completes the file from these chunks and fetches the rest.
+	PrevFiles map[uint32]PrevFile
+}
+
+// PrevFile describes the previous version of a changed file.
+type PrevFile struct {
+	CacheKey string
+	Chunks   map[int64]reader.PrevChunk
 }
 
 // deltaChunkInfo is a single chunk's metadata, indexed by file id and chunk offset.
@@ -211,6 +221,20 @@ func diffSnapshots(oldSnap, newSnap *tocSnapshot) *DeltaResult {
 		}
 		res.StaleCacheKeys = append(res.StaleCacheKeys, reader.GenID(id, 0, oldTotal))
 		res.ChangedFiles = append(res.ChangedFiles, id)
+
+		shared := make(map[int64]reader.PrevChunk)
+		newChunks := newSnap.chunks[id]
+		for off, oi := range oldSnap.chunks[id] {
+			if ni, ok := newChunks[off]; ok && oi.Digest != "" && oi.Digest == ni.Digest && oi.Size == ni.Size {
+				shared[off] = reader.PrevChunk{Size: oi.Size, Digest: oi.Digest}
+			}
+		}
+		if len(shared) > 0 {
+			if res.PrevFiles == nil {
+				res.PrevFiles = make(map[uint32]PrevFile)
+			}
+			res.PrevFiles[id] = PrevFile{CacheKey: reader.GenID(id, 0, oldTotal), Chunks: shared}
+		}
 	}
 	return res
 }

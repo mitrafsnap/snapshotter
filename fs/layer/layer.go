@@ -567,6 +567,21 @@ func (l *layer) RefreshBlob(ctx context.Context, newDesc ocispec.Descriptor, exp
 
 	oldDigest := l.desc.Digest
 
+	// Keep the local copies of the previous versions of changed files open
+	// before their cache keys are evicted below. The new reader completes a
+	// changed file from the chunks that did not change and fetches only the
+	// changed ones from the registry.
+	if pp, ok := newReader.(reader.PreviousFileProvider); ok && !delta.Fallback {
+		for id, pf := range delta.PrevFiles {
+			cr, err := l.fsCache.Get(pf.CacheKey, cache.Direct())
+			if err != nil {
+				continue // the previous version was not read on this node
+			}
+			pp.SetPreviousFile(id, cr, cr, pf.Chunks)
+		}
+	}
+	oldReader := l.r
+
 	// Atomically swap the reader visible to FUSE nodes.
 	l.rr.swap(newReader)
 
@@ -575,6 +590,9 @@ func (l *layer) RefreshBlob(ctx context.Context, newDesc ocispec.Descriptor, exp
 	l.desc = newDesc
 	l.verifiableReader = vr
 	l.r = newReader
+	if pp, ok := oldReader.(reader.PreviousFileProvider); ok {
+		pp.ReleasePreviousFiles() // left over from an earlier update
+	}
 
 	// Reset so callers can re-trigger them against the new blob
 	l.prefetchOnce = sync.Once{}
